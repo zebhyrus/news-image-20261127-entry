@@ -1,1 +1,1 @@
-{"description":"One page newspaper front page for 27 November 2026 world news","license":"MIT","main":"main.ts","name":"news-image-20261127-entry","scripts":{"start":"node main.ts"},"type":"module","version":"1.0.0"}
+{"description":"One page newspaper front page for 27 November 2026 world news","license":"MIT","main":"main.ts","name":"news-image-20261127-entry","scripts":{"start":"node main.ts"},"type":"module","version":"2.3.0"}
