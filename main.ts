@@ -1,561 +1,416 @@
-// THE WORLD front page for 27 November 2026, version 2.3.0
-// One Node program, no dependencies, no assets, no network.
-// It paints a 1024 by 1024 RGB bitmap and writes a PNG by hand.
-import { deflateSync } from "node:zlib";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+// THE WORLD front page for Friday 27 November 2026.
+// Rebuild of the 27 Nov entry in the 28 Nov format: 35 dated stories,
+// 9 regions, real serif and sans fonts, Blue Marble map, UTC timeline,
+// DATE CHECK with a reflowed column (7 excluded + 6 not yet), HOW SURE
+// legend, THE DAY IN NUMBERS. Node program, no dependencies. It builds
+// entry.svg from stories.ts, then renders it to entry.png with headless
+// Chrome. Output dir comes from MAKEFUN_OUTPUT_DIR, else out.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { LEADS, ILLUSTRATED, BRIEFS, NUMBERS, TIMELINE, DATE_CHECK_EXCLUDED, DATE_CHECK_NOT_YET, TOTAL_STORIES, REGION_COUNT } from "./stories.ts";
 
-const W = 1024;
-const H = 1024;
-const img = new Uint8Array(W * H * 3);
-img.fill(255);
+const here = dirname(fileURLToPath(import.meta.url));
+const CHROME = "/home/hatch/workspace/makefun/chrome-extract/chrome-linux64/chrome";
+const SERIF = "Liberation Serif, DejaVu Serif, Georgia, serif";
+const SANS = "Liberation Sans, DejaVu Sans, Arial, sans-serif";
+const INK = "#111111";
+const PAPER = "#f7f1e3";
+const RED = "#b91c1c";
 
-function px(x: number, y: number, r: number, g: number, b: number): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 3;
-  img[i] = r;
-  img[i + 1] = g;
-  img[i + 2] = b;
+function esc(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function fillRect(x: number, y: number, w: number, h: number, r: number, g: number, b: number): void {
-  for (let yy = y; yy < y + h; yy++) {
-    for (let xx = x; xx < x + w; xx++) {
-      px(xx, yy, r, g, b);
-    }
+// Average glyph width as a fraction of font size. Conservative on purpose.
+function charW(fs: number, bold: boolean, serif: boolean): number {
+  return fs * (serif ? (bold ? 0.54 : 0.5) : bold ? 0.56 : 0.51);
+}
+
+function wrap(text: string, maxW: number, fs: number, bold = false, serif = false): string[] {
+  const cw = charW(fs, bold, serif);
+  const maxChars = Math.max(8, Math.floor(maxW / cw));
+  const words = text.split(" ");
+  const lines: string[] = [];
+  let cur = "";
+  for (const w of words) {
+    const next = cur ? cur + " " + w : w;
+    if (next.length <= maxChars) { cur = next; continue; }
+    if (cur) lines.push(cur);
+    if (w.length > maxChars) {
+      let rest = w;
+      while (rest.length > maxChars) { lines.push(rest.slice(0, maxChars)); rest = rest.slice(maxChars); }
+      cur = rest;
+    } else cur = w;
   }
+  if (cur) lines.push(cur);
+  return lines;
 }
 
-function hline(x: number, y: number, w: number, r: number, g: number, b: number): void {
-  fillRect(x, y, w, 1, r, g, b);
+function fitOne(text: string, maxW: number, fs: number, bold = false, serif = false): string {
+  const cw = charW(fs, bold, serif);
+  const maxChars = Math.max(8, Math.floor(maxW / cw));
+  if (text.length <= maxChars) return text;
+  return text.slice(0, Math.max(8, maxChars - 1)) + "…";
 }
 
-function vline(x: number, y: number, h: number, r: number, g: number, b: number): void {
-  fillRect(x, y, 1, h, r, g, b);
+function text(x: number, y: number, s: string, fs: number, fill = INK, serif = false, bold = false, anchor = "start", spacing = 0): string {
+  const ls = spacing ? ` letter-spacing="${spacing}"` : "";
+  return `<text x="${x}" y="${y}" font-family="${serif ? SERIF : SANS}" font-size="${fs}" font-weight="${bold ? "bold" : "normal"}" fill="${fill}" text-anchor="${anchor}"${ls}>${esc(s)}</text>`;
 }
 
-function line(x0: number, y0: number, x1: number, y1: number, r: number, g: number, b: number): void {
-  const dx = Math.abs(x1 - x0);
-  const dy = Math.abs(y1 - y0);
-  const sx = x0 < x1 ? 1 : -1;
-  const sy = y0 < y1 ? 1 : -1;
-  let err = dx - dy;
-  let x = x0;
-  let y = y0;
-  for (;;) {
-    px(x, y, r, g, b);
-    if (x === x1 && y === y1) break;
-    const e2 = 2 * err;
-    if (e2 > -dy) {
-      err -= dy;
-      x += sx;
-    }
-    if (e2 < dx) {
-      err += dx;
-      y += sy;
-    }
-  }
+function lines(x: number, y: number, ls: string[], fs: number, lh: number, fill = INK, serif = false, bold = false): string {
+  return ls.map((l, i) => text(x, y + i * lh, l, fs, fill, serif, bold)).join("\n");
 }
 
-function circle(cx: number, cy: number, rad: number, r: number, g: number, b: number): void {
-  for (let yy = cy - rad; yy <= cy + rad; yy++) {
-    for (let xx = cx - rad; xx <= cx + rad; xx++) {
-      const dx = xx - cx;
-      const dy = yy - cy;
-      if (dx * dx + dy * dy <= rad * rad) {
-        px(xx, yy, r, g, b);
-      }
-    }
-  }
+function tagLine(s: { source: string; sure: string; date: string }): string {
+  return s.sure + "  ·  " + s.source + "  ·  " + s.date;
 }
 
-function ring(cx: number, cy: number, outer: number, inner: number, r: number, g: number, b: number): void {
-  for (let yy = cy - outer; yy <= cy + outer; yy++) {
-    for (let xx = cx - outer; xx <= cx + outer; xx++) {
-      const dx = xx - cx;
-      const dy = yy - cy;
-      const d2 = dx * dx + dy * dy;
-      if (d2 <= outer * outer && d2 >= inner * inner) {
-        px(xx, yy, r, g, b);
-      }
-    }
-  }
-}
-
-function thickLine(x0: number, y0: number, x1: number, y1: number, rad: number, r: number, g: number, b: number): void {
-  const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
-  for (let i = 0; i <= steps; i++) {
-    const t = steps === 0 ? 0 : i / steps;
-    circle(Math.round(x0 + (x1 - x0) * t), Math.round(y0 + (y1 - y0) * t), rad, r, g, b);
-  }
-}
-
-function triSign(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
-  return (ax - cx) * (by - cy) - (bx - cx) * (ay - cy);
-}
-
-function triangle(x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, r: number, g: number, b: number): void {
-  const minX = Math.min(x0, x1, x2);
-  const maxX = Math.max(x0, x1, x2);
-  const minY = Math.min(y0, y1, y2);
-  const maxY = Math.max(y0, y1, y2);
-  for (let yy = minY; yy <= maxY; yy++) {
-    for (let xx = minX; xx <= maxX; xx++) {
-      const d0 = triSign(xx, yy, x0, y0, x1, y1);
-      const d1 = triSign(xx, yy, x1, y1, x2, y2);
-      const d2 = triSign(xx, yy, x2, y2, x0, y0);
-      const neg = d0 < 0 || d1 < 0 || d2 < 0;
-      const pos = d0 > 0 || d1 > 0 || d2 > 0;
-      if (!(neg && pos)) {
-        px(xx, yy, r, g, b);
-      }
-    }
-  }
-}
-
-function diamond(cx: number, cy: number, rx: number, ry: number, r: number, g: number, b: number): void {
-  triangle(cx, cy - ry, cx - rx, cy, cx + rx, cy, r, g, b);
-  triangle(cx, cy + ry, cx - rx, cy, cx + rx, cy, r, g, b);
-}
-
-const CRC_TABLE = new Uint32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) {
-    c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-  }
-  CRC_TABLE[n] = c >>> 0;
-}
-
-function crc32(bytes: Uint8Array): number {
-  let c = 0xffffffff;
-  for (const byte of bytes) {
-    c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  out[0] = (data.length >>> 24) & 0xff;
-  out[1] = (data.length >>> 16) & 0xff;
-  out[2] = (data.length >>> 8) & 0xff;
-  out[3] = data.length & 0xff;
-  for (let i = 0; i < 4; i++) {
-    out[4 + i] = type.charCodeAt(i);
-  }
-  out.set(data, 8);
-  const crcData = new Uint8Array(4 + data.length);
-  crcData.set(out.subarray(4, 8), 0);
-  crcData.set(data, 4);
-  const crc = crc32(crcData);
-  out[8 + data.length] = (crc >>> 24) & 0xff;
-  out[9 + data.length] = (crc >>> 16) & 0xff;
-  out[10 + data.length] = (crc >>> 8) & 0xff;
-  out[11 + data.length] = crc & 0xff;
-  return out;
-}
-
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const part of parts) total += part.length;
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
-}
-
-function encodePNG(): Uint8Array {
-  const raw = new Uint8Array(H * (1 + W * 3));
-  for (let y = 0; y < H; y++) {
-    raw[y * (1 + W * 3)] = 0;
-    raw.set(img.subarray(y * W * 3, (y + 1) * W * 3), y * (1 + W * 3) + 1);
-  }
-  const idat = deflateSync(raw, { level: 9 });
-  const ihdr = new Uint8Array(13);
-  ihdr[0] = (W >>> 24) & 0xff;
-  ihdr[1] = (W >>> 16) & 0xff;
-  ihdr[2] = (W >>> 8) & 0xff;
-  ihdr[3] = W & 0xff;
-  ihdr[4] = (H >>> 24) & 0xff;
-  ihdr[5] = (H >>> 16) & 0xff;
-  ihdr[6] = (H >>> 8) & 0xff;
-  ihdr[7] = H & 0xff;
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  return concatBytes([sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", new Uint8Array(0))]);
-}
-
-// Hand built 6 by 9 bitmap font. Each row is 6 bits, leftmost bit is bit 5.
-// Capitals and digits are 7 rows tall on rows 0 to 6. Lowercase x height is
-// rows 2 to 6, ascenders reach row 0, and p, g, q, y and j descend to rows 7 and 8.
-// The 0 glyph carries a diagonal slash so it never reads as O. I has top and
-// bottom bars, l has a foot only, and 1 has a flag, a two pixel stem and a foot.
-// c is open on the right, e carries a full middle bar, and g hooks left at the
-// foot of its descender while q drops straight down.
-const FONT: Record<string, number[]> = {
-  "A": [0b011110, 0b100001, 0b100001, 0b100001, 0b111111, 0b100001, 0b100001, 0b000000, 0b000000],
-  "B": [0b111110, 0b100001, 0b100001, 0b111110, 0b100001, 0b100001, 0b111110, 0b000000, 0b000000],
-  "C": [0b011110, 0b100001, 0b100000, 0b100000, 0b100000, 0b100001, 0b011110, 0b000000, 0b000000],
-  "D": [0b111110, 0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b111110, 0b000000, 0b000000],
-  "E": [0b111111, 0b100000, 0b100000, 0b111110, 0b100000, 0b100000, 0b111111, 0b000000, 0b000000],
-  "F": [0b111111, 0b100000, 0b100000, 0b111110, 0b100000, 0b100000, 0b100000, 0b000000, 0b000000],
-  "G": [0b011110, 0b100001, 0b100000, 0b101111, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "H": [0b100001, 0b100001, 0b100001, 0b111111, 0b100001, 0b100001, 0b100001, 0b000000, 0b000000],
-  "I": [0b011110, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100, 0b011110, 0b000000, 0b000000],
-  "J": [0b000111, 0b000010, 0b000010, 0b000010, 0b000010, 0b100010, 0b011100, 0b000000, 0b000000],
-  "K": [0b100001, 0b100010, 0b100100, 0b111000, 0b100100, 0b100010, 0b100001, 0b000000, 0b000000],
-  "L": [0b100000, 0b100000, 0b100000, 0b100000, 0b100000, 0b100000, 0b111111, 0b000000, 0b000000],
-  "M": [0b100001, 0b110011, 0b101101, 0b101101, 0b100001, 0b100001, 0b100001, 0b000000, 0b000000],
-  "N": [0b100001, 0b110001, 0b101001, 0b100101, 0b100011, 0b100001, 0b100001, 0b000000, 0b000000],
-  "O": [0b011110, 0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "P": [0b111110, 0b100001, 0b100001, 0b111110, 0b100000, 0b100000, 0b100000, 0b000000, 0b000000],
-  "Q": [0b011110, 0b100001, 0b100001, 0b100001, 0b100101, 0b100010, 0b011101, 0b000000, 0b000000],
-  "R": [0b111110, 0b100001, 0b100001, 0b111110, 0b100100, 0b100010, 0b100001, 0b000000, 0b000000],
-  "S": [0b011110, 0b100000, 0b100000, 0b011110, 0b000001, 0b000001, 0b111110, 0b000000, 0b000000],
-  "T": [0b111111, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100, 0b000000, 0b000000],
-  "U": [0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "V": [0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b010010, 0b001100, 0b000000, 0b000000],
-  "W": [0b100001, 0b100001, 0b100001, 0b100001, 0b101101, 0b101101, 0b010010, 0b000000, 0b000000],
-  "X": [0b100001, 0b100001, 0b010010, 0b001100, 0b010010, 0b100001, 0b100001, 0b000000, 0b000000],
-  "Y": [0b100001, 0b100001, 0b010010, 0b001100, 0b001100, 0b001100, 0b001100, 0b000000, 0b000000],
-  "Z": [0b111111, 0b000010, 0b000100, 0b001000, 0b010000, 0b100000, 0b111111, 0b000000, 0b000000],
-  "a": [0b000000, 0b000000, 0b011110, 0b000001, 0b011111, 0b100001, 0b011111, 0b000000, 0b000000],
-  "b": [0b100000, 0b100000, 0b111110, 0b100001, 0b100001, 0b100001, 0b111110, 0b000000, 0b000000],
-  "c": [0b000000, 0b000000, 0b011110, 0b100001, 0b100000, 0b100001, 0b011110, 0b000000, 0b000000],
-  "d": [0b000001, 0b000001, 0b011111, 0b100001, 0b100001, 0b100001, 0b011111, 0b000000, 0b000000],
-  "e": [0b000000, 0b000000, 0b011110, 0b100001, 0b111111, 0b100000, 0b011110, 0b000000, 0b000000],
-  "f": [0b001110, 0b010000, 0b010000, 0b111110, 0b010000, 0b010000, 0b010000, 0b000000, 0b000000],
-  "g": [0b000000, 0b000000, 0b011110, 0b100001, 0b100001, 0b100001, 0b011110, 0b000011, 0b011110],
-  "h": [0b100000, 0b100000, 0b111110, 0b100001, 0b100001, 0b100001, 0b100001, 0b000000, 0b000000],
-  "i": [0b001100, 0b000000, 0b001100, 0b001100, 0b001100, 0b001100, 0b011110, 0b000000, 0b000000],
-  "j": [0b001100, 0b000000, 0b000110, 0b000110, 0b000110, 0b000110, 0b000110, 0b000110, 0b011100],
-  "k": [0b100000, 0b100000, 0b100010, 0b100100, 0b111000, 0b100100, 0b100010, 0b000000, 0b000000],
-  "l": [0b011000, 0b001000, 0b001000, 0b001000, 0b001000, 0b001000, 0b011110, 0b000000, 0b000000],
-  "m": [0b000000, 0b000000, 0b110110, 0b101101, 0b101101, 0b101101, 0b101101, 0b000000, 0b000000],
-  "n": [0b000000, 0b000000, 0b111110, 0b100001, 0b100001, 0b100001, 0b100001, 0b000000, 0b000000],
-  "o": [0b000000, 0b000000, 0b011110, 0b100001, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "p": [0b000000, 0b000000, 0b111110, 0b100001, 0b100001, 0b111110, 0b100000, 0b100000, 0b100000],
-  "q": [0b000000, 0b000000, 0b011111, 0b100001, 0b100001, 0b100001, 0b011111, 0b000001, 0b000001],
-  "r": [0b000000, 0b000000, 0b101110, 0b110100, 0b101000, 0b100000, 0b100000, 0b000000, 0b000000],
-  "s": [0b000000, 0b000000, 0b011111, 0b100000, 0b011110, 0b000001, 0b111110, 0b000000, 0b000000],
-  "t": [0b001000, 0b001000, 0b111110, 0b001000, 0b001000, 0b001000, 0b001110, 0b000000, 0b000000],
-  "u": [0b000000, 0b000000, 0b100001, 0b100001, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "v": [0b000000, 0b000000, 0b100001, 0b100001, 0b100001, 0b010010, 0b001100, 0b000000, 0b000000],
-  "w": [0b000000, 0b000000, 0b100001, 0b100001, 0b101101, 0b101101, 0b010010, 0b000000, 0b000000],
-  "x": [0b000000, 0b000000, 0b100001, 0b010010, 0b001100, 0b010010, 0b100001, 0b000000, 0b000000],
-  "y": [0b000000, 0b000000, 0b100001, 0b100001, 0b010010, 0b001100, 0b001000, 0b001000, 0b011100],
-  "z": [0b000000, 0b000000, 0b111111, 0b000010, 0b001100, 0b010000, 0b111111, 0b000000, 0b000000],
-  "0": [0b011110, 0b100011, 0b100101, 0b101001, 0b110001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "1": [0b010000, 0b011000, 0b001100, 0b001100, 0b001100, 0b001100, 0b011110, 0b000000, 0b000000],
-  "2": [0b011110, 0b100001, 0b000001, 0b001110, 0b010000, 0b100000, 0b111111, 0b000000, 0b000000],
-  "3": [0b111110, 0b000001, 0b000001, 0b011110, 0b000001, 0b000001, 0b111110, 0b000000, 0b000000],
-  "4": [0b000010, 0b000110, 0b001010, 0b010010, 0b111111, 0b000010, 0b000010, 0b000000, 0b000000],
-  "5": [0b111111, 0b100000, 0b111110, 0b000001, 0b000001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "6": [0b001110, 0b010000, 0b100000, 0b111110, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "7": [0b111111, 0b000001, 0b000010, 0b000100, 0b001000, 0b001000, 0b001000, 0b000000, 0b000000],
-  "8": [0b011110, 0b100001, 0b100001, 0b011110, 0b100001, 0b100001, 0b011110, 0b000000, 0b000000],
-  "9": [0b011110, 0b100001, 0b100001, 0b011111, 0b000001, 0b000010, 0b011100, 0b000000, 0b000000],
-  " ": [0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b000000],
-  ".": [0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b011000, 0b011000, 0b000000, 0b000000],
-  ",": [0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b011000, 0b011000, 0b001000, 0b010000],
-  ";": [0b000000, 0b000000, 0b011000, 0b011000, 0b000000, 0b011000, 0b011000, 0b001000, 0b010000],
-  ":": [0b000000, 0b000000, 0b011000, 0b011000, 0b000000, 0b011000, 0b011000, 0b000000, 0b000000],
-  "'": [0b001100, 0b001000, 0b010000, 0b000000, 0b000000, 0b000000, 0b000000, 0b000000, 0b000000],
-  "!": [0b001100, 0b001100, 0b001100, 0b001100, 0b001100, 0b000000, 0b011000, 0b000000, 0b000000],
-  "?": [0b011110, 0b100001, 0b000001, 0b001110, 0b001000, 0b000000, 0b001100, 0b000000, 0b000000],
-  "%": [0b110001, 0b110010, 0b000100, 0b001000, 0b010000, 0b010011, 0b100011, 0b000000, 0b000000],
-  "$": [0b001000, 0b011110, 0b101000, 0b011100, 0b000101, 0b111110, 0b001000, 0b000000, 0b000000],
-  "/": [0b000011, 0b000010, 0b000100, 0b001000, 0b010000, 0b100000, 0b110000, 0b000000, 0b000000],
-  "(": [0b000110, 0b001000, 0b010000, 0b010000, 0b010000, 0b001000, 0b000110, 0b000000, 0b000000],
-  ")": [0b011000, 0b000100, 0b000010, 0b000010, 0b000010, 0b000100, 0b011000, 0b000000, 0b000000],
-};
-
-function drawGlyph(ch: string, x: number, y: number, s: number, r: number, g: number, b: number): void {
-  const rows = FONT[ch] ?? FONT["?"];
-  for (let row = 0; row < 9; row++) {
-    const bits = rows[row];
-    for (let col = 0; col < 6; col++) {
-      if ((bits >> (5 - col)) & 1) {
-        fillRect(x + col * s, y + row * s, s, s, r, g, b);
-      }
-    }
-  }
-}
-
-function textWidth(s: string, scale: number): number {
-  if (s.length === 0) return 0;
-  return s.length * 7 * scale - scale;
-}
-
-function drawText(s: string, x: number, y: number, scale: number, r: number, g: number, b: number): void {
-  let cx = x;
-  for (const ch of s) {
-    drawGlyph(ch, cx, y, scale, r, g, b);
-    cx += 7 * scale;
-  }
-}
-
-function drawTextCentered(s: string, cx: number, y: number, scale: number, r: number, g: number, b: number): void {
-  drawText(s, Math.round(cx - textWidth(s, scale) / 2), y, scale, r, g, b);
-}
-
-// Flat illustrations, one per story band. Each draws inside a 150 by 64 box at x, y.
-function illBallot(x: number, y: number): void {
-  fillRect(x + 22, y + 2, 20, 16, 245, 245, 245);
-  fillRect(x + 22, y + 2, 20, 2, 60, 60, 60);
-  fillRect(x + 22, y + 16, 20, 2, 60, 60, 60);
-  fillRect(x + 10, y + 18, 44, 36, 30, 70, 140);
-  fillRect(x + 20, y + 18, 24, 3, 255, 255, 255);
-  drawText("65", x + 62, y + 24, 1, 20, 20, 20);
-  drawText("130", x + 122, y + 24, 1, 20, 20, 20);
-  fillRect(x + 62, y + 38, 80, 10, 210, 210, 210);
-  fillRect(x + 62, y + 38, 40, 10, 0, 140, 70);
-  fillRect(x + 62, y + 38, 80, 1, 20, 20, 20);
-}
-
-function illEuStars(x: number, y: number): void {
-  const cx = x + 75;
-  const cy = y + 32;
-  circle(cx, cy, 19, 30, 80, 160);
-  drawText("45", cx - 13, cy - 8, 2, 255, 255, 255);
-  const pts: Array<[number, number]> = [
-    [cx + 27, cy],
-    [cx + 13, cy - 23],
-    [cx - 13, cy - 23],
-    [cx - 27, cy],
-    [cx - 13, cy + 23],
-    [cx + 13, cy + 23],
-  ];
-  for (const p of pts) {
-    diamond(p[0], p[1], 5, 4, 250, 200, 0);
-  }
-}
-
-function illShip(x: number, y: number): void {
-  circle(x + 118, y + 14, 10, 200, 40, 40);
-  vline(x + 60, y + 10, 26, 40, 40, 40);
-  triangle(x + 60, y + 10, x + 76, y + 15, x + 60, y + 20, 200, 40, 40);
-  fillRect(x + 20, y + 32, 80, 6, 40, 40, 40);
-  triangle(x + 14, y + 38, x + 112, y + 38, x + 98, y + 52, 30, 70, 140);
-  triangle(x + 14, y + 38, x + 98, y + 52, x + 28, y + 52, 30, 70, 140);
-  hline(x + 10, y + 57, 60, 40, 120, 200);
-  hline(x + 60, y + 60, 80, 40, 120, 200);
-  hline(x + 20, y + 62, 50, 40, 120, 200);
-}
-
-function illStorm(x: number, y: number): void {
-  circle(x + 45, y + 24, 14, 150, 150, 150);
-  circle(x + 70, y + 18, 16, 150, 150, 150);
-  circle(x + 95, y + 24, 14, 150, 150, 150);
-  fillRect(x + 32, y + 24, 76, 14, 150, 150, 150);
-  triangle(x + 66, y + 40, x + 76, y + 40, x + 68, y + 52, 250, 200, 0);
-  triangle(x + 72, y + 48, x + 80, y + 48, x + 70, y + 60, 250, 200, 0);
-  line(x + 40, y + 42, x + 36, y + 54, 40, 100, 220);
-  line(x + 56, y + 42, x + 52, y + 54, 40, 100, 220);
-  line(x + 92, y + 42, x + 88, y + 54, 40, 100, 220);
-  line(x + 108, y + 42, x + 104, y + 54, 40, 100, 220);
-}
-
-function illMarket(x: number, y: number): void {
-  hline(x + 10, y + 54, 130, 40, 40, 40);
-  vline(x + 14, y + 8, 46, 40, 40, 40);
-  thickLine(x + 20, y + 48, x + 50, y + 38, 2, 0, 140, 60);
-  thickLine(x + 50, y + 38, x + 80, y + 40, 2, 0, 140, 60);
-  thickLine(x + 80, y + 40, x + 110, y + 20, 2, 0, 140, 60);
-  thickLine(x + 110, y + 20, x + 132, y + 12, 2, 0, 140, 60);
-  triangle(x + 132, y + 12, x + 120, y + 10, x + 126, y + 22, 0, 140, 60);
-  circle(x + 20, y + 48, 3, 0, 140, 60);
-  circle(x + 50, y + 38, 3, 0, 140, 60);
-  circle(x + 80, y + 40, 3, 0, 140, 60);
-  circle(x + 110, y + 20, 3, 0, 140, 60);
-}
-
-function illRefinery(x: number, y: number): void {
-  fillRect(x + 14, y + 26, 18, 30, 120, 120, 120);
-  fillRect(x + 38, y + 18, 16, 38, 140, 140, 140);
-  fillRect(x + 60, y + 30, 26, 26, 120, 120, 120);
-  fillRect(x + 96, y + 12, 12, 44, 100, 100, 100);
-  triangle(x + 98, y + 12, x + 108, y + 12, x + 103, y + 2, 240, 120, 0);
-  triangle(x + 100, y + 12, x + 106, y + 12, x + 103, y + 6, 250, 200, 0);
-  circle(x + 118, y + 8, 5, 170, 170, 170);
-  circle(x + 128, y + 4, 4, 170, 170, 170);
-  fillRect(x + 18, y + 32, 4, 4, 40, 40, 40);
-  fillRect(x + 42, y + 24, 4, 4, 40, 40, 40);
-  fillRect(x + 66, y + 36, 4, 4, 40, 40, 40);
-  hline(x + 8, y + 56, 134, 40, 40, 40);
-}
-
-function illDrone(x: number, y: number): void {
-  fillRect(x + 8, y + 44, 134, 14, 220, 190, 140);
-  fillRect(x + 20, y + 30, 34, 14, 120, 120, 120);
-  circle(x + 37, y + 30, 8, 140, 140, 140);
-  fillRect(x + 32, y + 36, 6, 8, 40, 40, 40);
-  hline(x + 76, y + 12, 20, 40, 40, 40);
-  hline(x + 102, y + 12, 20, 40, 40, 40);
-  fillRect(x + 86, y + 16, 26, 8, 40, 40, 40);
-  vline(x + 92, y + 24, 6, 40, 40, 40);
-  vline(x + 106, y + 24, 6, 40, 40, 40);
-  circle(x + 99, y + 27, 2, 200, 40, 40);
-}
-
-function illBoat(x: number, y: number): void {
-  fillRect(x + 8, y + 40, 134, 18, 60, 140, 220);
-  vline(x + 72, y + 10, 24, 40, 40, 40);
-  triangle(x + 72, y + 10, x + 88, y + 15, x + 72, y + 20, 200, 40, 40);
-  triangle(x + 40, y + 34, x + 110, y + 34, x + 98, y + 50, 30, 70, 140);
-  triangle(x + 40, y + 34, x + 98, y + 50, x + 52, y + 50, 30, 70, 140);
-  hline(x + 14, y + 52, 40, 255, 255, 255);
-  hline(x + 90, y + 55, 44, 255, 255, 255);
-}
-
-function illFlags(x: number, y: number): void {
-  vline(x + 30, y + 8, 48, 40, 40, 40);
-  vline(x + 70, y + 8, 48, 40, 40, 40);
-  vline(x + 110, y + 8, 48, 40, 40, 40);
-  fillRect(x + 30, y + 8, 34, 16, 0, 140, 70);
-  fillRect(x + 70, y + 8, 34, 16, 230, 230, 230);
-  fillRect(x + 70, y + 8, 34, 1, 120, 120, 120);
-  fillRect(x + 70, y + 23, 34, 1, 120, 120, 120);
-  fillRect(x + 110, y + 8, 34, 16, 200, 40, 40);
-  hline(x + 8, y + 56, 134, 40, 40, 40);
-}
-
-function illParliament(x: number, y: number): void {
-  triangle(x + 10, y + 28, x + 94, y + 28, x + 52, y + 12, 120, 120, 120);
-  fillRect(x + 14, y + 28, 76, 28, 150, 150, 150);
-  fillRect(x + 26, y + 32, 3, 20, 245, 245, 245);
-  fillRect(x + 40, y + 32, 3, 20, 245, 245, 245);
-  fillRect(x + 54, y + 32, 3, 20, 245, 245, 245);
-  fillRect(x + 68, y + 32, 3, 20, 245, 245, 245);
-  fillRect(x + 10, y + 56, 84, 4, 120, 120, 120);
-  drawText("?", x + 108, y + 22, 3, 220, 170, 0);
-}
-
-function illSanctions(x: number, y: number): void {
-  ring(x + 60, y + 32, 24, 18, 200, 30, 30);
-  thickLine(x + 43, y + 15, x + 77, y + 49, 3, 200, 30, 30);
-  drawText("2", x + 100, y + 25, 2, 200, 30, 30);
-}
-
-function illShield(x: number, y: number): void {
-  fillRect(x + 45, y + 4, 60, 34, 30, 90, 180);
-  triangle(x + 45, y + 38, x + 105, y + 38, x + 75, y + 60, 30, 90, 180);
-  drawText("115", x + 58, y + 16, 2, 255, 255, 255);
-  diamond(x + 30, y + 20, 5, 4, 250, 200, 0);
-  diamond(x + 120, y + 20, 5, 4, 250, 200, 0);
-}
-
-interface Story {
-  h: string;
-  l1: string;
-  l2: string;
-  ill: (x: number, y: number) => void;
-}
-
-const STORIES: Story[] = [
-  {
-    h: "New Zealand coalition one seat short",
-    l1: "Luxon wins 65 of 130 seats, one short of a majority;",
-    l2: "Labour takes 36.",
-    ill: illBallot,
-  },
-  {
-    h: "EU budget talks stall, Ukraine loan backed",
-    l1: "Leaders failed to agree the 2028 to 2034 budget",
-    l2: "of 1.6 trillion euros; 24 states backed a 45 billion euro loan.",
-    ill: illEuStars,
-  },
-  {
-    h: "Japan plans a 353 billion dollar defence budget",
-    l1: "Tokyo weighs 56.3 trillion yen over five years",
-    l2: "from fiscal 2027, below the level sought.",
-    ill: illShip,
-  },
-  {
-    h: "Storm cuts power to nearly a million",
-    l1: "A noreaster battered the US East Coast, cutting",
-    l2: "power to nearly one million; 440 flights cancelled and 2,200 delayed.",
-    ill: illStorm,
-  },
-  {
-    h: "Shares steady, dollar set for third gain",
-    l1: "Asian shares steadied after a bruising month;",
-    l2: "the dollar headed for a third monthly gain; Brent held near 96 dollars.",
-    ill: illMarket,
-  },
-  {
-    h: "Houthi strike kills one at a Saudi refinery",
-    l1: "A projectile struck Aramco Jazan refinery,",
-    l2: "killing a Nepali worker.",
-    ill: illRefinery,
-  },
-  {
-    h: "Drone strike in Kuwait kills two Italians",
-    l1: "Drones struck a defence station, killing two Italian",
-    l2: "technicians; Italy blamed Iran and Tehran denied any role.",
-    ill: illDrone,
-  },
-  {
-    h: "Seoul sends six North Koreans home by sea",
-    l1: "South Korea repatriated six North Koreans by sea after",
-    l2: "their boat drifted off the east coast; a seventh chose to stay.",
-    ill: illBoat,
-  },
-  {
-    h: "Turkey ratifies Mecca defence pact",
-    l1: "The pact was signed in Mecca in August with Pakistan",
-    l2: "and Saudi Arabia. Parliament ratified it on 5 November and Erdogan approved it.",
-    ill: illFlags,
-  },
-  {
-    h: "Serbia still without a prime minister",
-    l1: "The student movement that won in October has yet",
-    l2: "to name a prime minister; budget and gas deadlines loom.",
-    ill: illParliament,
-  },
-  {
-    h: "Australia sanctions two, blames Iran",
-    l1: "Australia sanctioned two people over antisemitic attacks",
-    l2: "it links to the Islamic Revolutionary Guard Corps.",
-    ill: illSanctions,
-  },
-  {
-    h: "Ukraine needs 115 billion euros for 2027",
-    l1: "Zelenskyy said Kyiv needs 115 billion euros for 2027,",
-    l2: "with 25 billion still sought; the EU covers 90 billion and Hungary refuses to join.",
-    ill: illShield,
-  },
+const SURE_COLOR: Record<string, string> = { OFFICIAL: "#166534", CONFIRMED: "#1e40af", REPORTED: "#92400e", CLAIM: "#991b1b" };
+const BLUE_MARBLE = readFileSync(join(here, "assets", "blue-marble.jpg")).toString("base64");
+// Map window: latitude +58 to -46 (104 deg) over longitude -180 to +180.
+// The bottom band moved up 26 px after compressing the illustrated grid
+// (row 64 to 60) and the briefs (row 14 to 13), so the map box top is
+// y 896 here, not 922 as on 28 Nov. Pin formula for this edition:
+// x = 20 + (lon + 180) / 360 * 308 ; y = 896 + (58 - lat) / 104 * 84.
+// Nudges from the computed position, all documented:
+// 1 New York +3x (as on 28 Nov); 3 Brussels +2x; 5 Washington DC -10x
+// so it clears New York; 7 New Zealand -4y so the circle clears the map
+// box bottom at y 980; 8 Dhaka +2x (as on 28 Nov) to clear Delhi;
+// 9 Jazan -6x +4y to clear Kuwait and Ankara; 11 Ankara -2x +7y to
+// clear Kyiv; 13 Madrid -3x +3y to clear Brussels. All other pins sit
+// on their computed position. Every pair of pins is at least 13 px
+// apart, so the r 6.5 circles never overlap.
+const MAP_PINS: [number, number, number][] = [
+  [1, 114, 910], [2, 200, 902], [3, 180, 902], [4, 294, 914], [5, 98, 911],
+  [6, 275, 924], [7, 324, 972], [8, 253, 924], [9, 204, 933], [10, 215, 919],
+  [11, 200, 918], [12, 240, 920], [13, 168, 913],
 ];
 
-function main(): void {
-  drawTextCentered("THE WORLD", W / 2, 8, 11, 20, 20, 20);
-  fillRect(16, 92, 992, 3, 20, 20, 20);
-  drawTextCentered("FRIDAY 27 NOVEMBER 2026", W / 2, 100, 2, 20, 20, 20);
-  fillRect(16, 120, 992, 2, 20, 20, 20);
-  for (let i = 0; i < STORIES.length; i++) {
-    const top = 132 + i * 71;
-    const s = STORIES[i];
-    s.ill(16, top + 3);
-    drawText(s.h, 178, top + 8, 2, 20, 20, 20);
-    drawText(s.l1, 178, top + 30, 1, 60, 60, 60);
-    drawText(s.l2, 178, top + 41, 1, 60, 60, 60);
-    if (i < STORIES.length - 1) {
-      hline(16, top + 70, 992, 220, 220, 220);
-    }
+// ---- Specific vector scenes, one per pictured story. x, y, w, h in px. ----
+// Scenes 1, 2, 3, 5, 6, 7, 8, 12, 13 are reused from the 28 Nov edition
+// (same stories: storm, missile, EU, cloud, bridge, NZ, fashion, rescue,
+// Spain). Scenes 4, 9, 10, 11 are new for this edition and live in the
+// second half of this file.
+function sceneStorm(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#1f3a5f"/>
+  <ellipse cx="${x + w * 0.3}" cy="${y + h * 0.28}" rx="${w * 0.26}" ry="${h * 0.16}" fill="#5b6b7a"/>
+  <ellipse cx="${x + w * 0.62}" cy="${y + h * 0.22}" rx="${w * 0.24}" ry="${h * 0.15}" fill="#7a8a99"/>
+  <polygon points="${x + w * 0.45},${y + h * 0.4} ${x + w * 0.38},${y + h * 0.62} ${x + w * 0.46},${y + h * 0.62} ${x + w * 0.4},${y + h * 0.82} ${x + w * 0.55},${y + h * 0.55} ${x + w * 0.47},${y + h * 0.55} ${x + w * 0.54},${y + h * 0.4}" fill="#f2c14e"/>
+  <g stroke="#9fc3e8" stroke-width="2"><line x1="${x + w * 0.2}" y1="${y + h * 0.5}" x2="${x + w * 0.16}" y2="${y + h * 0.66}"/><line x1="${x + w * 0.72}" y1="${y + h * 0.48}" x2="${x + w * 0.68}" y2="${y + h * 0.64}"/><line x1="${x + w * 0.85}" y1="${y + h * 0.55}" x2="${x + w * 0.82}" y2="${y + h * 0.7}"/></g>
+  <ellipse cx="${x + w * 0.78}" cy="${y + h * 0.78}" rx="${w * 0.16}" ry="${h * 0.1}" fill="#d94f3d"/><rect x="${x + w * 0.74}" y="${y + h * 0.86}" width="${w * 0.08}" height="${h * 0.1}" fill="#7a2e22"/>
+  <rect x="${x + w * 0.06}" y="${y + h * 0.72}" width="${w * 0.1}" height="${h * 0.24}" fill="#0e1a2b"/><rect x="${x + w * 0.2}" y="${y + h * 0.66}" width="${w * 0.09}" height="${h * 0.3}" fill="#0e1a2b"/>`;
+}
+
+function sceneMissile(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#232a35"/>
+  <circle cx="${x + w * 0.2}" cy="${y + h * 0.25}" r="3" fill="#f7f1e3"/><circle cx="${x + w * 0.55}" cy="${y + h * 0.15}" r="2" fill="#f7f1e3"/><circle cx="${x + w * 0.8}" cy="${y + h * 0.3}" r="3" fill="#f7f1e3"/>
+  <path d="M ${x + w * 0.1} ${y + h * 0.85} Q ${x + w * 0.45} ${y + h * 0.35} ${x + w * 0.78} ${y + h * 0.3}" stroke="#f2c14e" stroke-width="3" fill="none"/>
+  <polygon points="${x + w * 0.72},${y + h * 0.22} ${x + w * 0.86},${y + h * 0.3} ${x + w * 0.74},${y + h * 0.38}" fill="#e8e8e8"/>
+  <circle cx="${x + w * 0.86}" cy="${y + h * 0.3}" r="7" fill="#f97316"/><circle cx="${x + w * 0.86}" cy="${y + h * 0.3}" r="3" fill="#fde68a"/>
+  <circle cx="${x + w * 0.18}" cy="${y + h * 0.78}" r="10" fill="#f97316"/><circle cx="${x + w * 0.18}" cy="${y + h * 0.78}" r="5" fill="#fde68a"/>
+  <rect x="${x}" y="${y + h * 0.88}" width="${w}" height="${h * 0.12}" fill="#3f4a3a"/>`;
+}
+
+function sceneEU(x: number, y: number, w: number, h: number): string {
+  let stars = "";
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
+    const sx = x + w * 0.5 + Math.cos(a) * w * 0.36;
+    const sy = y + h * 0.5 + Math.sin(a) * h * 0.36;
+    stars += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="3" fill="#f2c14e"/>`;
   }
-  drawTextCentered("Sources: Reuters and partners, 27 November 2026", W / 2, 998, 1, 100, 100, 100);
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#1e3a8a"/>${stars}
+  <rect x="${x + w * 0.32}" y="${y + h * 0.55}" width="${w * 0.36}" height="${h * 0.3}" fill="#f7f1e3"/>
+  <polygon points="${x + w * 0.3},${y + h * 0.55} ${x + w * 0.5},${y + h * 0.38} ${x + w * 0.7},${y + h * 0.55}" fill="#b91c1c"/>
+  <text x="${x + w * 0.5}" y="${y + h * 0.8}" font-family="${SERIF}" font-size="${Math.round(h * 0.22)}" font-weight="bold" fill="#111111" text-anchor="middle">45</text>`;
+}
+
+function sceneCloud(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#0f2a43"/>
+  <rect x="${x + w * 0.1}" y="${y + h * 0.55}" width="${w * 0.2}" height="${h * 0.35}" fill="#334155"/><rect x="${x + w * 0.4}" y="${y + h * 0.55}" width="${w * 0.2}" height="${h * 0.35}" fill="#334155"/><rect x="${x + w * 0.7}" y="${y + h * 0.55}" width="${w * 0.2}" height="${h * 0.35}" fill="#334155"/>
+  <g fill="#38bdf8"><circle cx="${x + w * 0.16}" cy="${y + h * 0.62}" r="2"/><circle cx="${x + w * 0.46}" cy="${y + h * 0.62}" r="2"/><circle cx="${x + w * 0.76}" cy="${y + h * 0.62}" r="2"/></g>
+  <ellipse cx="${x + w * 0.5}" cy="${y + h * 0.32}" rx="${w * 0.32}" ry="${h * 0.2}" fill="#e8eef4"/>
+  <polygon points="${x + w * 0.5},${y + h * 0.12} ${x + w * 0.44},${y + h * 0.28} ${x + w * 0.52},${y + h * 0.28} ${x + w * 0.46},${y + h * 0.44} ${x + w * 0.58},${y + h * 0.24} ${x + w * 0.52},${y + h * 0.24} ${x + w * 0.58},${y + h * 0.12}" fill="#dc2626"/>
+  <rect x="${x + w * 0.62}" y="${y + h * 0.55}" width="${w * 0.16}" height="${h * 0.2}" rx="2" fill="#f2c14e"/>`;
+}
+
+function sceneBridge(x: number, y: number, w: number, h: number): string {
+  let ships = "";
+  for (let i = 0; i < 4; i++) {
+    const sx = x + w * (0.08 + i * 0.22);
+    ships += `<polygon points="${sx},${y + h * 0.55} ${sx + w * 0.18},${y + h * 0.55} ${sx + w * 0.15},${y + h * 0.72} ${sx + w * 0.03},${y + h * 0.72}" fill="#374151"/><rect x="${sx + w * 0.05}" y="${y + h * 0.42}" width="${w * 0.08}" height="${h * 0.13}" fill="#6b7280"/>`;
+  }
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#7dd3fc"/>
+  <rect x="${x}" y="${y + h * 0.5}" width="${w}" height="${h * 0.5}" fill="#0369a1"/>
+  ${ships}
+  <rect x="${x + w * 0.05}" y="${y + h * 0.48}" width="${w * 0.9}" height="${h * 0.07}" fill="#f2c14e"/>
+  <g stroke="#e0f2fe" stroke-width="2" fill="none"><path d="M ${x + w * 0.05} ${y + h * 0.78} q ${w * 0.1} ${-h * 0.08} ${w * 0.2} 0 t ${w * 0.2} 0 t ${w * 0.2} 0 t ${w * 0.2} 0"/><path d="M ${x + w * 0.1} ${y + h * 0.9} q ${w * 0.1} ${-h * 0.08} ${w * 0.2} 0 t ${w * 0.2} 0 t ${w * 0.2} 0"/></g>`;
+}
+
+function sceneNZ(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#f1f5f9"/>
+  <rect x="${x + w * 0.08}" y="${y + h * 0.3}" width="${w * 0.3}" height="${h * 0.5}" fill="#1e40af"/>
+  <rect x="${x + w * 0.12}" y="${y + h * 0.18}" width="${w * 0.22}" height="${h * 0.14}" rx="2" fill="#f7f1e3" stroke="#111111"/>
+  <rect x="${x + w * 0.46}" y="${y + h * 0.2}" width="${w * 0.46}" height="${h * 0.14}" fill="#b91c1c"/>
+  <rect x="${x + w * 0.46}" y="${y + h * 0.38}" width="${w * 0.46}" height="${h * 0.14}" fill="#1e40af"/>
+  <rect x="${x + w * 0.46}" y="${y + h * 0.56}" width="${w * 0.1}" height="${h * 0.14}" fill="#166534"/>
+  <text x="${x + w * 0.46}" y="${y + h * 0.16}" font-family="${SANS}" font-size="9" font-weight="bold" fill="#111111">65</text>
+  <text x="${x + w * 0.92}" y="${y + h * 0.16}" font-family="${SANS}" font-size="9" font-weight="bold" fill="#111111">65</text>
+  <text x="${x + w * 0.46}" y="${y + h * 0.85}" font-family="${SANS}" font-size="9" font-weight="bold" fill="#166534">7 decides</text>`;
+}
+
+function sceneFashion(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#fdf2f8"/>
+  <path d="M ${x + w * 0.22} ${y + h * 0.2} L ${x + w * 0.32} ${y + h * 0.12} L ${x + w * 0.42} ${y + h * 0.2} L ${x + w * 0.5} ${y + h * 0.3} L ${x + w * 0.5} ${y + h * 0.75} L ${x + w * 0.14} ${y + h * 0.75} L ${x + w * 0.14} ${y + h * 0.3} Z" fill="#db2777"/>
+  <line x1="${x + w * 0.62}" y1="${y + h * 0.45}" x2="${x + w * 0.9}" y2="${y + h * 0.45}" stroke="#111111" stroke-width="3"/>
+  <polygon points="${x + w * 0.9},${y + h * 0.45} ${x + w * 0.8},${y + h * 0.35} ${x + w * 0.8},${y + h * 0.55}" fill="#111111"/>
+  <rect x="${x + w * 0.68}" y="${y + h * 0.6}" width="${w * 0.26}" height="${h * 0.3}" fill="#334155"/>
+  <polygon points="${x + w * 0.68},${y + h * 0.6} ${x + w * 0.76},${y + h * 0.48} ${x + w * 0.86},${y + h * 0.48} ${x + w * 0.94},${y + h * 0.6}" fill="#475569"/>
+  <text x="${x + w * 0.62}" y="${y + h * 0.18}" font-family="${SANS}" font-size="10" font-weight="bold" fill="#166534">$254m</text>`;
+}
+
+function sceneRescue(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#ecfdf5"/>
+  <rect x="${x + w * 0.08}" y="${y + h * 0.25}" width="${w * 0.4}" height="${h * 0.6}" fill="#94a3b8"/>
+  <g fill="#0f172a"><rect x="${x + w * 0.14}" y="${y + h * 0.35}" width="${w * 0.1}" height="${h * 0.12}"/><rect x="${x + w * 0.28}" y="${y + h * 0.35}" width="${w * 0.1}" height="${h * 0.12}"/><rect x="${x + w * 0.14}" y="${y + h * 0.55}" width="${w * 0.1}" height="${h * 0.12}"/><rect x="${x + w * 0.28}" y="${y + h * 0.55}" width="${w * 0.1}" height="${h * 0.12}"/></g>
+  <rect x="${x + w * 0.58}" y="${y + h * 0.2}" width="${w * 0.16}" height="${h * 0.45}" rx="3" fill="#1e293b"/>
+  <rect x="${x + w * 0.61}" y="${y + h * 0.26}" width="${w * 0.1}" height="${h * 0.3}" fill="#38bdf8"/>
+  <circle cx="${x + w * 0.86}" cy="${y + h * 0.45}" r="${h * 0.18}" fill="none" stroke="#166534" stroke-width="3"/>
+  <text x="${x + w * 0.86}" y="${y + h * 0.5}" font-family="${SANS}" font-size="10" font-weight="bold" fill="#166534" text-anchor="middle">164</text>
+  <text x="${x + w * 0.58}" y="${y + h * 0.85}" font-family="${SANS}" font-size="8" font-weight="bold" fill="#111111">FREED</text>`;
+}
+
+function sceneSpain(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#fef9c3"/>
+  <polygon points="${x + w * 0.2},${y + h * 0.45} ${x + w * 0.38},${y + h * 0.22} ${x + w * 0.56},${y + h * 0.45}" fill="#b91c1c"/>
+  <rect x="${x + w * 0.24}" y="${y + h * 0.45}" width="${w * 0.28}" height="${h * 0.35}" fill="#f2c14e"/>
+  <rect x="${x + w * 0.34}" y="${y + h * 0.58}" width="${w * 0.08}" height="${h * 0.22}" fill="#7c2d12"/>
+  <rect x="${x + w * 0.64}" y="${y + h * 0.3}" width="${w * 0.26}" height="${h * 0.5}" fill="#1e40af"/>
+  <rect x="${x + w * 0.67}" y="${y + h * 0.38}" width="${w * 0.2}" height="${h * 0.1}" rx="2" fill="#f7f1e3" stroke="#111111"/>
+  <rect x="${x + w * 0.64}" y="${y + h * 0.3}" width="${w * 0.26}" height="${h * 0.08}" fill="#b91c1c"/>
+  <rect x="${x + w * 0.64}" y="${y + h * 0.72}" width="${w * 0.26}" height="${h * 0.08}" fill="#b91c1c"/>`;
+}
+
+// ---- Four new scenes for this edition (stories 4, 9, 10, 11). ----
+function sceneJapan(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#dbeafe"/>
+  <polygon points="${x + w * 0.05},${y + h * 0.85} ${x + w * 0.5},${y + h * 0.12} ${x + w * 0.95},${y + h * 0.85}" fill="#64748b"/>
+  <polygon points="${x + w * 0.38},${y + h * 0.32} ${x + w * 0.5},${y + h * 0.12} ${x + w * 0.62},${y + h * 0.32} ${x + w * 0.56},${y + h * 0.42} ${x + w * 0.44},${y + h * 0.42}" fill="#f8fafc"/>
+  <rect x="${x}" y="${y + h * 0.85}" width="${w}" height="${h * 0.15}" fill="#0369a1"/>
+  <polygon points="${x + w * 0.1},${y + h * 0.85} ${x + w * 0.34},${y + h * 0.85} ${x + w * 0.3},${y + h * 0.72} ${x + w * 0.14},${y + h * 0.72}" fill="#1e293b"/>
+  <rect x="${x + w * 0.19}" y="${y + h * 0.6}" width="${w * 0.06}" height="${h * 0.12}" fill="#334155"/>
+  <polygon points="${x + w * 0.68},${y + h * 0.28} ${x + w * 0.86},${y + h * 0.34} ${x + w * 0.68},${y + h * 0.4}" fill="#475569"/>
+  <line x1="${x + w * 0.6}" y1="${y + h * 0.34}" x2="${x + w * 0.68}" y2="${y + h * 0.34}" stroke="#94a3b8" stroke-width="2"/>
+  <polygon points="${x + w * 0.72},${y + h * 0.5} ${x + w * 0.84},${y + h * 0.55} ${x + w * 0.72},${y + h * 0.6}" fill="#64748b"/>`;
+}
+
+function sceneRefinery(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#1f2937"/>
+  <ellipse cx="${x + w * 0.62}" cy="${y + h * 0.2}" rx="${w * 0.2}" ry="${h * 0.12}" fill="#6b7280"/>
+  <ellipse cx="${x + w * 0.7}" cy="${y + h * 0.1}" rx="${w * 0.16}" ry="${h * 0.09}" fill="#9ca3af"/>
+  <rect x="${x + w * 0.12}" y="${y + h * 0.4}" width="${w * 0.12}" height="${h * 0.55}" fill="#374151"/>
+  <rect x="${x + w * 0.3}" y="${y + h * 0.3}" width="${w * 0.1}" height="${h * 0.65}" fill="#4b5563"/>
+  <rect x="${x + w * 0.46}" y="${y + h * 0.5}" width="${w * 0.14}" height="${h * 0.45}" fill="#374151"/>
+  <polygon points="${x + w * 0.3},${y + h * 0.3} ${x + w * 0.26},${y + h * 0.18} ${x + w * 0.35},${y + h * 0.1} ${x + w * 0.4},${y + h * 0.18} ${x + w * 0.38},${y + h * 0.3}" fill="#f97316"/>
+  <polygon points="${x + w * 0.32},${y + h * 0.28} ${x + w * 0.34},${y + h * 0.18} ${x + w * 0.37},${y + h * 0.28}" fill="#fde68a"/>
+  <circle cx="${x + w * 0.68}" cy="${y + h * 0.72}" r="${h * 0.14}" fill="#9ca3af"/>
+  <line x1="${x + w * 0.24}" y1="${y + h * 0.6}" x2="${x + w * 0.3}" y2="${y + h * 0.6}" stroke="#9ca3af" stroke-width="3"/>
+  <line x1="${x + w * 0.4}" y1="${y + h * 0.55}" x2="${x + w * 0.46}" y2="${y + h * 0.55}" stroke="#9ca3af" stroke-width="3"/>
+  <rect x="${x}" y="${y + h * 0.92}" width="${w}" height="${h * 0.08}" fill="#111827"/>`;
+}
+
+function sceneDrone(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#312e81"/>
+  <rect x="${x}" y="${y + h * 0.45}" width="${w}" height="${h * 0.15}" fill="#c2410c"/>
+  <rect x="${x}" y="${y + h * 0.6}" width="${w}" height="${h * 0.4}" fill="#c89b6a"/>
+  <circle cx="${x + w * 0.85}" cy="${y + h * 0.2}" r="${h * 0.12}" fill="#fde68a"/>
+  <g fill="#0f172a"><rect x="${x + w * 0.2}" y="${y + h * 0.22}" width="${w * 0.16}" height="${h * 0.05}"/><rect x="${x + w * 0.14}" y="${y + h * 0.24}" width="${w * 0.28}" height="${h * 0.02}"/><rect x="${x + w * 0.5}" y="${y + h * 0.32}" width="${w * 0.12}" height="${h * 0.04}"/><rect x="${x + w * 0.45}" y="${y + h * 0.34}" width="${w * 0.22}" height="${h * 0.02}"/><rect x="${x + w * 0.68}" y="${y + h * 0.18}" width="${w * 0.1}" height="${h * 0.03}"/><rect x="${x + w * 0.64}" y="${y + h * 0.2}" width="${w * 0.18}" height="${h * 0.015}"/></g>
+  <circle cx="${x + w * 0.28}" cy="${y + h * 0.3}" r="2" fill="#ef4444"/><circle cx="${x + w * 0.56}" cy="${y + h * 0.38}" r="2" fill="#22c55e"/>
+  <rect x="${x + w * 0.08}" y="${y + h * 0.68}" width="${w * 0.3}" height="${h * 0.18}" fill="#78716c"/>
+  <polygon points="${x + w * 0.08},${y + h * 0.68} ${x + w * 0.23},${y + h * 0.58} ${x + w * 0.38},${y + h * 0.68}" fill="#57534e"/>
+  <rect x="${x + w * 0.55}" y="${y + h * 0.74}" width="${w * 0.3}" height="${h * 0.1}" fill="#44403c"/>
+  <g fill="#fde68a"><circle cx="${x + w * 0.15}" cy="${y + h * 0.92}" r="1.5"/><circle cx="${x + w * 0.35}" cy="${y + h * 0.92}" r="1.5"/><circle cx="${x + w * 0.55}" cy="${y + h * 0.92}" r="1.5"/><circle cx="${x + w * 0.75}" cy="${y + h * 0.92}" r="1.5"/></g>`;
+}
+
+function scenePact(x: number, y: number, w: number, h: number): string {
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#e0f2fe"/>
+  <rect x="${x + w * 0.1}" y="${y + h * 0.55}" width="${w * 0.8}" height="${h * 0.35}" fill="#e7e5e4"/>
+  <g fill="#a8a29e"><rect x="${x + w * 0.18}" y="${y + h * 0.6}" width="${w * 0.06}" height="${h * 0.3}"/><rect x="${x + w * 0.32}" y="${y + h * 0.6}" width="${w * 0.06}" height="${h * 0.3}"/><rect x="${x + w * 0.62}" y="${y + h * 0.6}" width="${w * 0.06}" height="${h * 0.3}"/><rect x="${x + w * 0.76}" y="${y + h * 0.6}" width="${w * 0.06}" height="${h * 0.3}"/></g>
+  <path d="M ${x + w * 0.35} ${y + h * 0.55} A ${w * 0.15} ${h * 0.22} 0 0 1 ${x + w * 0.65} ${y + h * 0.55} Z" fill="#78716c"/>
+  <rect x="${x + w * 0.08}" y="${y + h * 0.5}" width="${w * 0.84}" height="${h * 0.05}" fill="#a8a29e"/>
+  <g stroke="#44403c" stroke-width="2"><line x1="${x + w * 0.2}" y1="${y + h * 0.12}" x2="${x + w * 0.2}" y2="${y + h * 0.5}"/><line x1="${x + w * 0.5}" y1="${y + h * 0.12}" x2="${x + w * 0.5}" y2="${y + h * 0.5}"/><line x1="${x + w * 0.8}" y1="${y + h * 0.12}" x2="${x + w * 0.8}" y2="${y + h * 0.5}"/></g>
+  <rect x="${x + w * 0.2}" y="${y + h * 0.12}" width="${w * 0.22}" height="${h * 0.16}" fill="#dc2626"/>
+  <circle cx="${x + w * 0.28}" cy="${y + h * 0.2}" r="${h * 0.05}" fill="#f8fafc"/>
+  <rect x="${x + w * 0.5}" y="${y + h * 0.12}" width="${w * 0.22}" height="${h * 0.16}" fill="#166534"/>
+  <rect x="${x + w * 0.5}" y="${y + h * 0.12}" width="${w * 0.05}" height="${h * 0.16}" fill="#f8fafc"/>
+  <rect x="${x + w * 0.8}" y="${y + h * 0.12}" width="${w * 0.22}" height="${h * 0.16}" fill="#166534"/>
+  <rect x="${x + w * 0.8}" y="${y + h * 0.19}" width="${w * 0.22}" height="${h * 0.02}" fill="#f8fafc"/>`;
+}
+
+const SCENES: Record<number, (x: number, y: number, w: number, h: number) => string> = {
+  1: sceneStorm, 2: sceneMissile, 3: sceneEU, 4: sceneJapan, 5: sceneCloud, 6: sceneBridge,
+  7: sceneNZ, 8: sceneFashion, 9: sceneRefinery, 10: sceneDrone, 11: scenePact, 12: sceneRescue, 13: sceneSpain,
+};
+
+// ---- Page layout ----
+// Geometry changes from 28 Nov, all to free room for the longer DATE CHECK
+// column (7 excluded + 6 not yet, 14 wrapped lines + 2 headers):
+// illustrated grid rows 64 to 60, brief rows 14 to 13, so the bottom band
+// starts at y 890 instead of 916 and the map box top is y 896.
+function buildPage(): string {
+  const p: string[] = [];
+  p.push(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">`);
+  p.push(`<rect x="0" y="0" width="1024" height="1024" fill="${PAPER}"/>`);
+  p.push(`<rect x="10" y="10" width="1004" height="1004" fill="none" stroke="${INK}" stroke-width="2"/>`);
+  p.push(`<rect x="18" y="18" width="988" height="988" fill="none" stroke="${INK}" stroke-width="0.75"/>`);
+
+  // Masthead
+  p.push(text(512, 78, "THE WORLD", 62, INK, true, true, "middle", 6));
+  p.push(text(512, 102, "FRIDAY 27 NOVEMBER 2026", 17, RED, false, true, "middle", 4));
+  p.push(text(512, 121, `${TOTAL_STORIES} DATED STORIES · ${REGION_COUNT} REGIONS · ALL FROM FRIDAY 27 NOVEMBER 2026`, 12, INK, false, true, "middle", 1));
+  p.push(text(512, 137, "HOW SURE   OFFICIAL on record    CONFIRMED 2 or more agencies    REPORTED one outlet    CLAIM one party claim", 9.5, "#444444", false, false, "middle"));
+  p.push(`<line x1="24" y1="146" x2="1000" y2="146" stroke="${INK}" stroke-width="2"/>`);
+
+  // The day in numbers
+  const cellW = 976 / 6;
+  NUMBERS.forEach((n, i) => {
+    const cx = 24 + cellW * i;
+    p.push(text(cx + cellW / 2, 166, n.big, 20, INK, true, true, "middle"));
+    p.push(text(cx + cellW / 2, 179, fitOne(n.label, cellW - 6, 7.5), 7.5, "#444444", false, false, "middle"));
+    if (i < 5) p.push(`<line x1="${cx + cellW}" y1="152" x2="${cx + cellW}" y2="182" stroke="#c9bfa5" stroke-width="1"/>`);
+  });
+  p.push(`<line x1="24" y1="186" x2="1000" y2="186" stroke="${INK}" stroke-width="1"/>`);
+
+  // Lead 1, full width
+  const l1 = LEADS[0];
+  p.push(SCENES[1](24, 194, 240, 92));
+  p.push(`<rect x="24" y="194" width="240" height="92" fill="none" stroke="${INK}" stroke-width="1"/>`);
+  p.push(lines(276, 214, wrap("1. " + l1.title, 724, 19, true, true).slice(0, 2), 19, 22, INK, true, true));
+  p.push(lines(276, 256, wrap(l1.body, 724, 11).slice(0, 2), 11, 13, "#333333"));
+  p.push(text(276, 284, tagLine(l1), 9, SURE_COLOR[l1.sure], false, true));
+  p.push(`<line x1="24" y1="294" x2="1000" y2="294" stroke="${INK}" stroke-width="1"/>`);
+
+  // Leads 2 and 3, side by side
+  [LEADS[1], LEADS[2]].forEach((ld, k) => {
+    const bx = 24 + k * 496;
+    p.push(SCENES[ld.n](bx, 302, 140, 86));
+    p.push(`<rect x="${bx}" y="302" width="140" height="86" fill="none" stroke="${INK}" stroke-width="1"/>`);
+    const tx = bx + 150;
+    p.push(lines(tx, 318, wrap(ld.n + ". " + ld.title, 336, 14, true, true).slice(0, 3), 14, 16, INK, true, true));
+    const headLines = wrap(ld.n + ". " + ld.title, 336, 14, true, true).slice(0, 3).length;
+    const bodyY = 318 + headLines * 16 + 2;
+    p.push(lines(tx, bodyY, wrap(ld.body, 336, 9.5).slice(0, 3), 9.5, 11.5, "#333333"));
+    p.push(text(tx, 390, tagLine(ld), 8.5, SURE_COLOR[ld.sure], false, true));
+    if (k === 0) p.push(`<line x1="512" y1="302" x2="512" y2="392" stroke="#c9bfa5" stroke-width="1"/>`);
+  });
+  p.push(`<line x1="24" y1="398" x2="1000" y2="398" stroke="${INK}" stroke-width="2"/>`);
+
+  // Illustrated grid, 10 stories, 2 columns x 5 rows, 60 px rows
+  ILLUSTRATED.forEach((s, i) => {
+    const col = i % 2;
+    const row = Math.floor(i / 2);
+    const bx = 24 + col * 496;
+    const by = 404 + row * 60;
+    p.push(SCENES[s.n](bx, by + 3, 92, 50));
+    p.push(`<rect x="${bx}" y="${by + 3}" width="92" height="50" fill="none" stroke="${INK}" stroke-width="1"/>`);
+    const tx = bx + 102;
+    const hl = wrap(s.n + ". " + s.title, 384, 11.5, true, true).slice(0, 2);
+    p.push(lines(tx, by + 14, hl, 11.5, 13, INK, true, true));
+    // In the 60 px rows the body sits 2 px higher and the tag 1 px lower
+    // than the 28 Nov grid, so the tag clears the body descenders.
+    p.push(lines(tx, by + 38, wrap(s.body, 384, 9).slice(0, 2), 9, 10.5, "#333333"));
+    p.push(text(tx, by + 58, tagLine(s), 7.5, SURE_COLOR[s.sure], false, true));
+    if (row < 4) p.push(`<line x1="24" y1="${by + 60}" x2="1000" y2="${by + 60}" stroke="#ddd3b8" stroke-width="1"/>`);
+    if (col === 0) p.push(`<line x1="512" y1="${by}" x2="512" y2="${by + 58}" stroke="#ddd3b8" stroke-width="1"/>`);
+  });
+  p.push(`<line x1="24" y1="708" x2="1000" y2="708" stroke="${INK}" stroke-width="2"/>`);
+
+  // Briefs, 13 px rows
+  p.push(text(24, 722, "THE REST OF THE DAY IN BRIEF", 12, INK, false, true, "start", 1));
+  p.push(text(1000, 722, "Number colour is the HOW SURE tag: green OFFICIAL, blue CONFIRMED, amber REPORTED, red CLAIM", 8.5, "#444444", false, false, "end"));
+  BRIEFS.forEach((s, i) => {
+    const col = i % 2;
+    const row = Math.floor(i / 2);
+    const bx = 24 + col * 496;
+    const by = 736 + row * 13;
+    const line = fitOne(`${s.n}. ${s.title}  ·  ${s.source}`, 488, 10);
+    p.push(`<text x="${bx}" y="${by}" font-family="${SANS}" font-size="10" fill="${INK}"><tspan font-weight="bold" fill="${SURE_COLOR[s.sure]}">${s.n}.</tspan> ${esc(line.slice(String(s.n).length + 2))}</text>`);
+  });
+  p.push(`<line x1="24" y1="876" x2="1000" y2="876" stroke="${INK}" stroke-width="2"/>`);
+
+  // Bottom band: map, timeline, date check
+  p.push(text(24, 890, "WORLD MAP · PINS 1 TO 13", 11, INK, false, true, "start", 1));
+  p.push(text(344, 890, "THE DAY IN UTC", 11, INK, false, true, "start", 1));
+  p.push(text(672, 890, "DATE CHECK", 11, INK, false, true, "start", 1));
+  p.push(`<defs><clipPath id="mapClip"><rect x="20" y="896" width="308" height="84"/></clipPath></defs>`);
+  p.push(`<image x="20" y="896" width="308" height="84" href="data:image/jpeg;base64,${BLUE_MARBLE}" preserveAspectRatio="none" clip-path="url(#mapClip)"/>`);
+  p.push(`<rect x="20" y="896" width="308" height="84" fill="none" stroke="${INK}" stroke-width="1"/>`);
+  for (const [n, px, py] of MAP_PINS) {
+    p.push(`<circle cx="${px}" cy="${py}" r="6.5" fill="${RED}" stroke="#ffffff" stroke-width="1.5"/>`);
+    p.push(text(px, py + 3, String(n), 8, "#ffffff", false, true, "middle"));
+  }
+  TIMELINE.forEach((t, i) => {
+    const ty = 904 + i * 10.5;
+    p.push(text(344, ty, t.time, 9.5, RED, false, true));
+    p.push(text(384, ty, fitOne(t.text, 272, 9.5), 9.5, INK));
+  });
+  // DATE CHECK reflow: items are wrapped to the 324 px column at 7 pt
+  // with 6.5 pt leading, so the 7 excluded items take 8 lines and the
+  // 6 not yet items take 6 lines. Last baseline lands at 999.5, the
+  // same clearance as the 28 Nov edition.
+  p.push(text(672, 898, "EXCLUDED, NOT A LEAD", 8.5, RED, false, true));
+  let dcY = 906;
+  for (const d of DATE_CHECK_EXCLUDED) {
+    for (const l of wrap("· " + d, 324, 7)) { p.push(text(672, dcY, l, 7, INK)); dcY += 6.5; }
+  }
+  p.push(text(672, dcY + 2, "NOT YET, DO NOT REPORT AS DONE", 8.5, RED, false, true));
+  dcY += 2 + 7;
+  for (const d of DATE_CHECK_NOT_YET) {
+    for (const l of wrap("· " + d, 324, 7)) { p.push(text(672, dcY, l, 7, INK)); dcY += 6.5; }
+  }
+  p.push(`</svg>`);
+  return p.join("\n");
+}
+
+function fail(message: string): never {
+  console.error(`main.ts: ${message}`);
+  process.exit(1);
+}
+
+function main(): void {
+  const svg = buildPage();
+  // Zero dash check on every visible text node in the picture.
+  const textNodes = [...svg.matchAll(/<text[^>]*>(.*?)<\/text>/gs)].map((m) => m[1].replace(/<[^>]+>/g, ""));
+  const bad = textNodes.filter((t) => t.includes("-"));
+  if (bad.length > 0) fail(`dash found in visible text: ${JSON.stringify(bad.slice(0, 3))}`);
+  const tspanBad = [...svg.matchAll(/<tspan[^>]*>(.*?)<\/tspan>/gs)].map((m) => m[1]);
+  if (tspanBad.some((t) => t.includes("-"))) fail("dash found in a brief line");
+  if (LEADS.length !== 3 || ILLUSTRATED.length !== 10 || BRIEFS.length !== 22) {
+    fail(`story counts are ${LEADS.length} leads, ${ILLUSTRATED.length} illustrated, ${BRIEFS.length} briefs, expected 3, 10, 22`);
+  }
+  const svgPath = join(here, "entry.svg");
+  writeFileSync(svgPath, svg);
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || join(here, "out");
   mkdirSync(outDir, { recursive: true });
-  writeFileSync(join(outDir, "entry.png"), encodePNG());
-  console.log("Wrote entry.png 1024 by 1024 to " + outDir);
+  const pngPath = join(outDir, "entry.png");
+  if (!existsSync(CHROME)) fail(`chrome binary missing at ${CHROME}`);
+  try {
+    execFileSync(CHROME, ["--headless", "--disable-gpu", "--no-sandbox", "--hide-scrollbars", "--force-device-scale-factor=1", `--screenshot=${pngPath}`, "--window-size=1024,1024", `file://${svgPath}`], { stdio: "pipe", timeout: 120000 });
+  } catch (e) {
+    fail(`headless Chrome render failed: ${String(e).slice(0, 300)}`);
+  }
+  const data = readFileSync(pngPath);
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (data.length > 1048576) fail(`entry.png is ${data.length} bytes, over the 1048576 byte limit`);
+  if (data.length < 33 || !data.subarray(0, 8).equals(PNG_MAGIC)) fail("entry.png does not start with the PNG signature");
+  if (data.readUInt32BE(12) !== 0x49484452) fail("entry.png has no IHDR chunk where one is expected");
+  const width = data.readUInt32BE(16);
+  const height = data.readUInt32BE(20);
+  if (width !== 1024 || height !== 1024) fail(`entry.png is ${width}x${height}, expected 1024x1024`);
+  console.log(`wrote ${pngPath} (${data.length} bytes, ${width}x${height})`);
 }
 
 main();
